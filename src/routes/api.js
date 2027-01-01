@@ -30,8 +30,6 @@ router.post('/auth/login', authLimiter, auth.login);
  *       201:
  *         description: Created
  */
-router.post('/auth/register', auth.register);
-
 /**
  * @openapi
  * /api/auth/login:
@@ -50,8 +48,6 @@ router.post('/auth/register', auth.register);
  *       200:
  *         description: OK
  */
-router.post('/auth/login', auth.login);
-
 /**
  * @openapi
  * /api/wallet/accounts:
@@ -87,5 +83,18 @@ router.get('/wallet/accounts', verifyToken, wallet.getAccounts);
  *         description: Success
  */
 router.post('/wallet/transfer', verifyToken, wallet.transfer);
+
+/**
+ * @openapi
+ * /api/wallet/deposit:
+ *   post:
+ *     summary: Deposit funds into an owned account
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: Success
+ */
+router.post('/wallet/deposit', verifyToken, wallet.deposit);
 
 module.exports = router;

@@ -5,6 +5,7 @@ const prisma = require('../src/db');
 describe('Fintech Backend Node.js Integration Tests', () => {
     let userToken;
     let userAccountId;
+    let userAccountNum;
 
     beforeAll(async () => {
         // Clean database before tests run
@@ -68,11 +69,58 @@ describe('Fintech Backend Node.js Integration Tests', () => {
             expect(Array.isArray(res.body)).toBe(true);
             expect(res.body.length).toBeGreaterThan(0);
             userAccountId = res.body[0].id;
+            userAccountNum = res.body[0].accountNum;
         });
 
         it('should reject unauthenticated request', async () => {
             const res = await request(app).get('/api/wallet/accounts');
             expect(res.statusCode).toEqual(401);
+        });
+    });
+
+    describe('POST /api/wallet/transfer', () => {
+        it('should reject invalid decimal amounts', async () => {
+            const res = await request(app)
+                .post('/api/wallet/transfer')
+                .set('Authorization', `Bearer ${userToken}`)
+                .set('Idempotency-Key', 'invalid-transfer-test')
+                .send({
+                    senderAccountId: userAccountId,
+                    receiverAccountNum: userAccountNum,
+                    amount: '-1.00'
+                });
+
+            expect(res.statusCode).toEqual(400);
+            expect(res.body.error.code).toEqual('VALIDATION_ERROR');
+        });
+
+        it('should require an idempotency key', async () => {
+            const res = await request(app)
+                .post('/api/wallet/transfer')
+                .set('Authorization', `Bearer ${userToken}`)
+                .send({
+                    senderAccountId: userAccountId,
+                    receiverAccountNum: userAccountNum,
+                    amount: '1.00'
+                });
+
+            expect(res.statusCode).toEqual(400);
+            expect(res.body.error.message).toContain('idempotency-key');
+        });
+
+        it('should reject a transfer to the sender account', async () => {
+            const res = await request(app)
+                .post('/api/wallet/transfer')
+                .set('Authorization', `Bearer ${userToken}`)
+                .set('Idempotency-Key', 'same-account-test')
+                .send({
+                    senderAccountId: userAccountId,
+                    receiverAccountNum: userAccountNum,
+                    amount: '1.00'
+                });
+
+            expect(res.statusCode).toEqual(400);
+            expect(res.body.error.code).toEqual('VALIDATION_ERROR');
         });
     });
 });

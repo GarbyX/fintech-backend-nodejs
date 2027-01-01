@@ -47,6 +47,7 @@ model Transaction {
   id          String          @id @default(uuid())
   amount      Decimal         @db.Decimal(18, 4)
   type        TransactionType
+  idempotencyKey String?      @unique
   senderId    String?
   sender      Account?        @relation("Sender", fields: [senderId], references: [id])
   receiverId  String
