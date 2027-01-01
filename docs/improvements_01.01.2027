@@ -1,0 +1,181 @@
+User: Review app and suggest improvements
+
+Copilot: I’ll map the project structure and key configuration first, then trace the main request/auth/payment flows for concrete issues and prioritized improvements.
+
+Ran terminal command: rg --files -g '!node_modules' -g '!package-lock.json' | sort | sed 's#^./##' | head -250
+
+Read 
+Completed with input: {
+  "path": "/Users/gabriel.madichie/Documents/GitHub/fintech-backend-nodejs/package.json"
+}
+
+Ran terminal command: git --no-pager status --short && git --no-pager diff --stat
+
+Read 
+Completed with input: {
+  "path": "/Users/gabriel.madichie/Documents/GitHub/fintech-backend-nodejs/src/index.js"
+}
+
+Read 
+Completed with input: {
+  "path": "/Users/gabriel.madichie/Documents/GitHub/fintech-backend-nodejs/src/routes/api.js"
+}
+
+Read 
+Completed with input: {
+  "path": "/Users/gabriel.madichie/Documents/GitHub/fintech-backend-nodejs/src/controllers/auth.controller.js"
+}
+
+Read 
+Completed with input: {
+  "path": "/Users/gabriel.madichie/Documents/GitHub/fintech-backend-nodejs/src/controllers/wallet.controller.js"
+}
+
+Read 
+Completed with input: {
+  "path": "/Users/gabriel.madichie/Documents/GitHub/fintech-backend-nodejs/src/middleware/auth.js"
+}
+
+Read 
+Completed with input: {
+  "path": "/Users/gabriel.madichie/Documents/GitHub/fintech-backend-nodejs/prisma/schema.prisma"
+}
+
+Read 
+Completed with input: {
+  "path": "/Users/gabriel.madichie/Documents/GitHub/fintech-backend-nodejs/src/db.js"
+}
+
+Read 
+Completed with input: {
+  "path": "/Users/gabriel.madichie/Documents/GitHub/fintech-backend-nodejs/src/middleware/rateLimiter.js"
+}
+
+Read 
+Completed with input: {
+  "path": "/Users/gabriel.madichie/Documents/GitHub/fintech-backend-nodejs/tests/api.test.js"
+}
+
+Read 
+Completed with input: {
+  "path": "/Users/gabriel.madichie/Documents/GitHub/fintech-backend-nodejs/prisma/migrations/20261004054818_add_balance_check_constraint/migration.sql"
+}
+
+Read 
+Completed with input: {
+  "path": "/Users/gabriel.madichie/Documents/GitHub/fintech-backend-nodejs/README.md"
+}
+
+Read 
+Completed with input: {
+  "path": "/Users/gabriel.madichie/Documents/GitHub/fintech-backend-nodejs/docker-compose.yml"
+}
+
+Read 
+Completed with input: {
+  "path": "/Users/gabriel.madichie/Documents/GitHub/fintech-backend-nodejs/src/swagger.js"
+}
+
+Read 
+Completed with input: {
+  "path": "/Users/gabriel.madichie/Documents/GitHub/fintech-backend-nodejs/Dockerfile"
+}
+
+Read 
+Completed with input: {
+  "path": "/Users/gabriel.madichie/Documents/GitHub/fintech-backend-nodejs/entrypoint.sh"
+}
+
+Read 
+Completed with input: {
+  "path": "/Users/gabriel.madichie/Documents/GitHub/fintech-backend-nodejs/prisma/migrations/20261002152713_init/migration.sql"
+}
+
+Ran terminal command: npm test -- --runInBand
+
+Stop Terminal Session
+Completed with input: {
+  "shellId": "106"
+}
+
+The initial test run exposed a testability/runtime issue, so I’m narrowing the findings to confirmed defects and high-impact fintech risks rather than speculative style concerns.
+
+Ran terminal command: git --no-pager diff -- package-lock.json | head -30
+
+Search for `app\.listen|module\.exports|router\.post|amount|JWT_SECRET|err\.message|apiLi...`
+
+Search for `PORT|DATABASE_URL|JWT_SECRET|NODE_ENV`
+
+## Review summary
+
+The core transfer transaction uses PostgreSQL/Prisma correctly, but the application has several blocking reliability, security, and testability issues.
+
+### Critical
+
+1. **Tests cannot run**
+   - `src/index.js` starts listening immediately and does not export the Express app.
+   - Supertest received the module object instead of an Express application.
+   - **Fix:** Export `app`, and start the server only when `src/index.js` is executed directly.
+
+2. **Input validation is missing**
+   - `auth.controller.js` passes untrusted email/password directly to Prisma/bcrypt.
+   - Missing email, malformed email, weak password, and wrong body types can produce 500 responses or unsafe accounts.
+   - **Fix:** Add schema validation, normalize email addresses, enforce password policy, and return 400 for invalid input.
+
+3. **Money transfer is not idempotent**
+   - `wallet.controller.js` can transfer the same request multiple times if clients retry.
+   - **Fix:** Add an idempotency key with a unique database constraint and return the original transfer result for retries.
+
+4. **Float precision is still possible at the API boundary**
+   - `wallet.controller.js` accepts arbitrary JavaScript numbers.
+   - **Fix:** Accept amounts as decimal strings and explicitly validate a maximum precision matching `Decimal(18,4)`.
+
+### High
+
+5. **Duplicate authentication routes**
+   - `api.js` defines register/login once with a limiter and again without middleware at `api.js`.
+   - The first handler succeeds and ends the request, so the duplicate definitions are currently unreachable, but they should be removed to avoid confusion.
+
+6. **Global security middleware is missing**
+   - `helmet` is installed but unused.
+   - The unused `apiLimiter` is also not mounted.
+   - **Fix:** Add Helmet, a request-size limit, the general API limiter, CORS configuration, and centralized 404/error handlers.
+
+7. **Internal errors are exposed to clients**
+   - `auth.controller.js`, `wallet.controller.js`, and `index.js` return `err.message`.
+   - **Fix:** Log detailed server errors internally and return stable error codes to clients.
+
+8. **Account numbers are generated without secure randomness**
+   - `auth.controller.js` uses `Math.random()`, with no collision retry.
+   - **Fix:** Use a cryptographically secure generator or PostgreSQL sequence and retry unique-generation collisions.
+
+### Medium
+
+9. **Database startup and shutdown ordering are unreliable**
+   - The HTTP server starts before database connectivity is confirmed.
+   - Only `SIGTERM` is handled; `SIGINT` is missing.
+   - **Fix:** Connect to Prisma before listening, handle `SIGTERM` and `SIGINT`, and add shutdown timeouts.
+
+10. **Testing is destructive and environment-dependent**
+    - `api.test.js` deletes all users, accounts, and transactions.
+    - **Fix:** Require a dedicated test database, run migrations automatically, and use isolated test fixtures.
+
+11. **No deposit route is mounted**
+    - `wallet.controller.js` implements deposit, but `api.js` has no deposit endpoint.
+    - The implementation also lacks authenticated ownership checks.
+
+12. **Documentation inconsistencies**
+    - README references port `5000`, while Docker uses `5001`.
+    - Docker comments and README startup instructions are partly outdated.
+    - `.env.example` is absent, although both application and Compose depend on environment variables.
+
+### Recommended next steps
+
+1. Separate app creation from server startup.
+2. Add validation and centralized error handling.
+3. Add transfer idempotency and audit fields.
+4. Add unit/integration tests for concurrency, insufficient funds, unauthorized accounts, and duplicate retries.
+5. Add an isolated test database configuration.
+6. Document required environment variables and production ports.
+
+Update readme. Add project tree.

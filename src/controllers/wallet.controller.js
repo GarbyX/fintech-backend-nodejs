@@ -1,36 +1,80 @@
-// handles ACID money transfers:
-
 const prisma = require('../db');
+const { Prisma } = require('@prisma/client');
+
+function parseAmount(value) {
+    if (typeof value !== 'string' && typeof value !== 'number') return null;
+    const text = typeof value === 'number' ? value.toString() : value.trim();
+    if (!/^(?:0|[1-9]\d*)(?:\.\d{1,4})?$/.test(text)) return null;
+
+    try {
+        const amount = new Prisma.Decimal(text);
+        if (amount.lte(0) || amount.gt(new Prisma.Decimal('99999999999999.9999'))) return null;
+        return amount;
+    } catch {
+        return null;
+    }
+}
+
+function validation(res, message) {
+    return res.status(400).json({ error: { code: 'VALIDATION_ERROR', message } });
+}
 
 exports.getAccounts = async (req, res) => {
     try {
-        const accounts = await prisma.account.findMany({ where: { userId: req.user.userId } });
+        const accounts = await prisma.account.findMany({
+            where: { userId: req.user.userId },
+            orderBy: { createdAt: 'asc' }
+        });
         res.json(accounts);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        console.error('Failed to fetch accounts:', err);
+        res.status(500).json({ error: { code: 'ACCOUNTS_FAILED', message: 'Unable to fetch accounts' } });
     }
 };
 
 exports.deposit = async (req, res) => {
-    const { accountId, amount } = req.body;
-    if (!amount || amount <= 0) {
-        return res.status(400).json({ message: 'Amount must be greater than 0' });
+    const { accountId } = req.body;
+    const amount = parseAmount(req.body?.amount);
+    const idempotencyKey = req.header('idempotency-key');
+
+    if (!accountId || !amount) {
+        return validation(res, 'A valid accountId and amount are required');
+    }
+    if (!idempotencyKey || idempotencyKey.length > 128) {
+        return validation(res, 'A valid idempotency-key header is required');
     }
 
     try {
+        const existing = await prisma.transaction.findUnique({
+            where: { idempotencyKey },
+            include: { receiver: true }
+        });
+        if (existing) {
+            if (existing.receiver.userId !== req.user.userId) {
+                return res.status(409).json({
+                    error: { code: 'CONFLICT', message: 'Idempotency key is already in use by another account' }
+                });
+            }
+            return res.json({ message: 'Deposit completed successfully', idempotent: true });
+        }
+
         const updatedAccount = await prisma.$transaction(async (tx) => {
-            // Increment balance atomically
+            const owned = await tx.account.findFirst({
+                where: { id: accountId, userId: req.user.userId }
+            });
+            if (!owned) throw new Error('ACCOUNT_NOT_FOUND');
+
             const account = await tx.account.update({
                 where: { id: accountId },
                 data: { balance: { increment: amount } }
             });
 
-            // Record deposit transaction
             await tx.transaction.create({
                 data: {
                     amount,
                     type: 'DEPOSIT',
-                    receiverId: accountId
+                    receiverId: accountId,
+                    idempotencyKey
                 }
             });
 
@@ -39,114 +83,99 @@ exports.deposit = async (req, res) => {
 
         res.json({ message: 'Deposit successful', balance: updatedAccount.balance });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+            return res.status(409).json({
+                error: { code: 'CONFLICT', message: 'A transaction with this idempotency key already exists' }
+            });
+        }
+        if (err.message === 'ACCOUNT_NOT_FOUND') {
+            return res.status(404).json({ error: { code: 'ACCOUNT_NOT_FOUND', message: 'Account not found' } });
+        }
+        console.error('Deposit failed:', err);
+        res.status(500).json({ error: { code: 'DEPOSIT_FAILED', message: 'Unable to complete deposit' } });
     }
 };
 
 exports.transfer = async (req, res) => {
-    const { senderAccountId, receiverAccountNum, amount } = req.body;
-    if (!amount || amount <= 0) {
-        return res.status(400).json({ message: 'Invalid transfer amount' });
+    const { senderAccountId, receiverAccountNum } = req.body;
+    const amount = parseAmount(req.body?.amount);
+    const idempotencyKey = req.header('idempotency-key');
+
+    if (!senderAccountId || !receiverAccountNum || !amount) {
+        return validation(res, 'A valid sender, receiver, and amount are required');
+    }
+    if (!idempotencyKey || idempotencyKey.length > 128) {
+        return validation(res, 'A valid idempotency-key header is required');
     }
 
     try {
+        const existing = await prisma.transaction.findUnique({
+            where: { idempotencyKey },
+            include: { sender: true }
+        });
+        if (existing) {
+            if (!existing.sender || existing.sender.userId !== req.user.userId) {
+                return res.status(409).json({
+                    error: { code: 'CONFLICT', message: 'Idempotency key is already in use by another account' }
+                });
+            }
+            return res.json({ message: 'Transfer completed successfully', idempotent: true });
+        }
+
         await prisma.$transaction(async (tx) => {
-            // 1. Verify receiver exists prior to debiting
             const receiver = await tx.account.findUnique({
                 where: { accountNum: receiverAccountNum }
             });
-            if (!receiver) {
-                throw new Error('Receiver account not found');
-            }
+            if (!receiver) throw new Error('RECEIVER_NOT_FOUND');
+            if (receiver.id === senderAccountId) throw new Error('SAME_ACCOUNT');
 
-            if (receiver.id === senderAccountId) {
-                throw new Error('Cannot transfer funds to the same account');
-            }
-
-            // 2. Perform Atomic Conditional Update on sender
-            // The update succeeds ONLY if balance >= amount AT THE MOMENT OF EXECUTION
             const senderUpdate = await tx.account.updateMany({
                 where: {
                     id: senderAccountId,
-                    userId: req.user.userId, // Ensures account belongs to authenticated user
-                    balance: { gte: amount } // Prevents double-spending & negative balances under race conditions
+                    userId: req.user.userId,
+                    balance: { gte: amount }
                 },
-                data: {
-                    balance: { decrement: amount }
-                }
+                data: { balance: { decrement: amount } }
             });
-
             if (senderUpdate.count === 0) {
-                throw new Error('Insufficient funds, account invalid, or unauthorized');
+                throw new Error('INSUFFICIENT_OR_UNAUTHORIZED');
             }
 
-            // 3. Credit receiver account
             await tx.account.update({
                 where: { id: receiver.id },
-                data: {
-                    balance: { increment: amount }
-                }
+                data: { balance: { increment: amount } }
             });
 
-            // 4. Log ledger transaction record
             await tx.transaction.create({
                 data: {
                     amount,
                     type: 'TRANSFER',
                     senderId: senderAccountId,
-                    receiverId: receiver.id
+                    receiverId: receiver.id,
+                    idempotencyKey
                 }
             });
         });
 
         res.json({ message: 'Transfer completed successfully' });
     } catch (err) {
-        res.status(400).json({ error: err.message });
+        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+            return res.status(409).json({
+                error: { code: 'CONFLICT', message: 'A transaction with this idempotency key already exists' }
+            });
+        }
+        if (err.message === 'RECEIVER_NOT_FOUND') {
+            return res.status(404).json({ error: { code: 'RECEIVER_NOT_FOUND', message: 'Receiver account not found' } });
+        }
+        if (err.message === 'SAME_ACCOUNT') {
+            return validation(res, 'Cannot transfer funds to the same account');
+        }
+        if (err.message === 'INSUFFICIENT_OR_UNAUTHORIZED') {
+            return res.status(400).json({
+                error: { code: 'INSUFFICIENT_FUNDS', message: 'Insufficient funds, account invalid, or unauthorized' }
+            });
+        }
+        console.error('Transfer failed:', err);
+        res.status(500).json({ error: { code: 'TRANSFER_FAILED', message: 'Unable to complete transfer' } });
     }
 };
-
-/* Because findUnique does a standard SELECT without a row-level lock, 
- two concurrent requests sent at the exact same millisecond could both execute findUnique, 
- read the old balance ($100), pass the sender.balance < amount check, and both proceed to deduct $100. 
-Even inside a transaction, default isolation levels (Read Committed) do not lock the row during a read.
-*/
-
-/* The FIX:
-Option 1: Atomic Database Updates with Constraints (Simplest & Best)
-Instead of checking sender.balance < amount in JS, execute the update directly and check if a record was modified, or add a PostgreSQL CHECK constraint (balance >= 0).
-
-JavaScript
-// Execute decrement directly; if balance is insufficient, no rows update
-const updatedSender = await tx.account.updateMany({
-  where: {
-    id: senderAccountId,
-    balance: { gte: amount } // Ensures balance is sufficient AT THE MOMENT OF UPDATE
-  },
-  data: { balance: { decrement: amount } }
-});
-
-if (updatedSender.count === 0) {
-  throw new Error('Insufficient funds or account invalid');
-}
-Option 2: Pessimistic Row Locking (FOR UPDATE)
-Lock the sender's account row so parallel transactions are forced to wait:
-
-
-// Raw query to acquire SELECT ... FOR UPDATE lock in Prisma
-const [sender] = await tx.$queryRaw`
-  SELECT * FROM "Account" WHERE id = ${senderAccountId} FOR UPDATE
-`;
-
-*/
-
-
-/*
-High-Precision Ledger & ACID Transactions
-Floating-point arithmetic in software leads to compounding rounding errors—an absolute dealbreaker for financial systems.
-
-- Fixed-Point Precision: Configured Prisma ORM with Decimal(18,4) field types to ensure exact balance management down to fractional currency units.
-- Atomic Transfers: All multi-step fund transfers are wrapped inside strict PostgreSQL ACID transactions (prisma.$transaction) 
-using atomic conditional updates (balance >= amount). This guarantees that either both the debit and credit legs complete 
-successfully or roll back instantly—preventing balance oversights, race conditions, and orphan transactions.
-
-*/

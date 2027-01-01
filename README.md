@@ -1,57 +1,201 @@
-# Fintech Backend Node js
+# Fintech Backend Node.js
 
-A Node.js fintech service built with Express, PostgreSQL, Prisma ORM, JWT authentication and interactive Swagger API documentation.
+An Express and PostgreSQL fintech API for JWT authentication, account management, deposits, and ACID-safe wallet transfers. Prisma provides the database schema and type-safe data access, while Swagger provides interactive API documentation.
 
 ## Features
 
-- **Authentication:** JWT registration and login with bcrypt password hashing.
-- **ACID Financial Transactions:** Safe money transfers using PostgreSQL transactions and `Decimal` data types.
-- **Database ORM:** Prisma schema managing users, bank accounts, and transaction ledgers.
-- **Interactive API Docs:** Built-in Swagger UI at `/api-docs`.
+- User registration and login with bcrypt password hashing
+- Short-lived JWT bearer authentication
+- One or more bank accounts per user
+- Fixed-precision `Decimal(18,4)` balances
+- PostgreSQL-enforced non-negative balance constraint
+- Atomic deposits and wallet transfers
+- Conditional account debits that prevent negative balances
+- Idempotency keys for deposits and transfers
+- Securely generated account numbers
+- Helmet security headers and API/authentication rate limits
+- Swagger/OpenAPI documentation
+- Docker and Docker Compose support
 
-## Setup Instructions
+## Project Tree
 
-1. **Install Dependencies:**
+```text
+fintech-backend-nodejs/
+├── docs/
+│   └── swagger_ui.png
+├── prisma/
+│   ├── migrations/
+│   │   ├── 20261002152713_init/
+│   │   ├── 20261004054818_add_balance_check_constraint/
+│   │   └── 20270101142500_add_transaction_idempotency/
+│   └── schema.prisma
+├── src/
+│   ├── controllers/
+│   │   ├── auth.controller.js
+│   │   └── wallet.controller.js
+│   ├── middleware/
+│   │   ├── auth.js
+│   │   └── rateLimiter.js
+│   ├── routes/
+│   │   └── api.js
+│   ├── db.js
+│   ├── index.js
+│   └── swagger.js
+├── tests/
+│   └── api.test.js
+├── .dockerignore
+├── Dockerfile
+├── docker-compose.yml
+├── entrypoint.sh
+├── openapi.json
+├── package.json
+└── package-lock.json
+```
+
+## Requirements
+
+- Node.js 18 or newer
+- npm
+- PostgreSQL 15 or newer
+- Docker and Docker Compose (optional)
+
+## Environment Variables
+
+Create a `.env` file in the repository root:
+
+```dotenv
+DATABASE_URL=postgresql://postgres:postgrespassword@localhost:5433/fintech_nodejs_db?schema=public
+JWT_SECRET=replace-with-a-long-random-secret
+PORT=5001
+NODE_ENV=development
+
+# Docker Compose PostgreSQL settings
+POSTGRES_USER=postgres
+POSTGRES_PASSWORD=postgrespassword
+POSTGRES_DB=fintech_nodejs_db
+```
+
+Use a different, strong `JWT_SECRET` in every deployed environment.
+
+## Local Setup
+
+```bash
 npm install
-
-2. **Configure Environment Variables:**
-Create`.env` and set your database connection string and secret key.
-
-3. **Run Migrations:**
-npx prisma migrate dev
-
-4. **Start Application:**
+npx prisma generate
+npx prisma migrate deploy
 npm run dev
+```
 
-5. **Access API Docs:**
-Open `http://localhost:5000/api-docs` in your browser.
+The API will be available at `http://localhost:5001`.
 
-Script | Command | Purpose
+## Docker Setup
 
-- npm start
-node src/index.js 
-Runs the server in production mode
+```bash
+docker compose up --build
+```
 
-- npm run dev
-nodemon src/index.js
-Starts server in development with auto-reloading on code changes
+Docker Compose exposes PostgreSQL at host port `5433` and the API at port `5001`. The API uses port `5432` internally, so a container `DATABASE_URL` may use:
 
-- npm run db:migrate
-prisma migrate dev
-Applies database migrations locally
+```dotenv
+DATABASE_URL=postgresql://postgres:postgrespassword@postgres:5432/fintech_nodejs_db?schema=public
+```
 
-- npm run db:generate
-prisma generate
-Regenerates Prisma Client types after schema updates
+Stop containers while preserving database data:
 
-- npm run db:studio
-prisma studio
-Opens Prisma's visual database GUI at http:/localhost:5555
+```bash
+docker compose down
+```
+
+Remove containers and the database volume:
+
+```bash
+docker compose down -v
+```
+
+## Scripts
+
+| Command | Purpose |
+| --- | --- |
+| `npm start` | Start the API in production mode |
+| `npm run dev` | Start the API with Nodemon |
+| `npm test` | Run Jest integration tests |
+| `npm run db:migrate` | Create and apply a development migration |
+| `npm run db:generate` | Regenerate the Prisma Client |
+| `npm run db:studio` | Open Prisma Studio |
+
+## API Overview
+
+### Authentication
+
+| Method | Endpoint | Authentication |
+| --- | --- | --- |
+| `POST` | `/api/auth/register` | None |
+| `POST` | `/api/auth/login` | None |
+
+Registration requires a valid email and a password from 8 to 128 characters.
+
+### Wallet
+
+| Method | Endpoint | Authentication |
+| --- | --- | --- |
+| `GET` | `/api/wallet/accounts` | Bearer token |
+| `POST` | `/api/wallet/deposit` | Bearer token |
+| `POST` | `/api/wallet/transfer` | Bearer token |
+
+Money amounts must be decimal strings or numbers with no more than four decimal places. Example:
+
+```json
+{
+  "accountId": "account-uuid",
+  "amount": "125.5000"
+}
+```
+
+Deposit and transfer requests require an `Idempotency-Key` header containing a unique value of at least one character and no more than 128 characters. Reusing a key returns the original operation result without moving money a second time.
+
+Example transfer:
+
+```json
+{
+  "senderAccountId": "sender-account-uuid",
+  "receiverAccountNum": "1234567890",
+  "amount": "25.00"
+}
+```
 
 ## API Documentation
 
-![Swagger API Documentation](docs/swagger_ui.png)
+- Swagger UI: `http://localhost:5001/api-docs`
+- Raw OpenAPI JSON: `http://localhost:5001/api-docs-json`
+- Health check: `http://localhost:5001/health`
 
-Access the interactive OpenAPI documentation at `http://localhost:5000/api-docs` when running the service locally.
+The Swagger UI image is stored at [docs/swagger_ui.png](docs/swagger_ui.png).
 
-EOF
+## Money and Concurrency
+
+Balances use Prisma `Decimal(18,4)` values rather than JavaScript floating-point values. Account updates and ledger entries are committed inside Prisma/PostgreSQL transactions. Sender debits use an atomic conditional update with `balance >= amount`, and PostgreSQL also enforces `balance >= 0`.
+
+Idempotency keys are unique in the `Transaction` table. Concurrent retries for the same key cannot create duplicate ledger entries or balances.
+
+## Testing
+
+Configure `DATABASE_URL` for a dedicated test database before running:
+
+```bash
+npm test
+```
+
+Tests exercise application behavior through Supertest without starting an additional network listener.
+
+## Error Responses
+
+Errors use a stable JSON shape:
+
+```json
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "A valid sender, receiver, and amount are required"
+  }
+}
+```
